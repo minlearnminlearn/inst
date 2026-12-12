@@ -1560,26 +1560,126 @@ installdeps(){
 # its resolved entries re-mirrored here or runtime lookup falls back to host
 # libs (or a dangling link). Idempotent (ln -sfn), safe to run after each
 # Compile of any recipe - both toolchain pass-2 stages and user recipes.
+#
+# GATE: the self-built Glibc must NEVER leak into the host runtime search path.
+# SymlinkProgram links Glibc's 85 shared libs (libc.so.6, ld-linux-*.so, libm,
+# libpthread, ...) into /System/Links/Libraries. Every Debian host binary
+# (find, sed, cp, mv, tee, bash, ...) carries its OWN PT_INTERP - the host's
+# /lib64/ld-linux-x86-64.so.2 - so as soon as one runs with LD_LIBRARY_PATH
+# listing a directory that contains the self-built libc.so.6, the HOST loader
+# loads a libc from a different build: GLIBC_PRIVATE/ABI symbol mismatch ->
+# instant "Segmentation fault" (the exact SymlinkProgram/UpdateSettings/Log
+# cascade seen on the bootstrap VM). The self-built libc is therefore confined
+# to link-time visibility (LIBRARY_PATH) and to /Programs/Glibc/<ver>/lib
+# (ldd of pass-2 binaries resolves it there); it must never sit on a search
+# path that host-linked processes traverse.
 _refresh_index_view(){
+  # Run every helper below under a host-safe search path. The callers export
+  # goboLibraries=/System/Links/Libraries into LD_LIBRARY_PATH, and once Glibc
+  # has been SymlinkProgram-ed that directory holds the self-built libc - so a
+  # host readlink/ln/ls spawned here would die under the mismatched loader.
+  # Drop the Gobo lib dirs for the duration (host libc is found through the
+  # ldconfig cache, no LD_LIBRARY_PATH entry required), then restore.
+  local _saved_ldlibpath="${LD_LIBRARY_PATH:-}" _iv _iv_real
+  LD_LIBRARY_PATH="$(printf '%s' "$_saved_ldlibpath" | awk -F: '{for(i=1;i<=NF;i++) if($i!="" && $i!="." && $i!="./" && $i!="/System/Links/Libraries" && $i!="/System/Index/lib"){printf "%s%s",(p?":":""),$i; p=1}}')"
+  export LD_LIBRARY_PATH
+
   mkdir -p /System/Index/bin /System/Index/lib /System/Index/include
-  for _ixb in /System/Links/Executables/*; do
-    [ -e "$_ixb" ] || continue
-    _ixb_real=$(readlink -f "$_ixb" 2>/dev/null)
-    [ -n "$_ixb_real" ] && [ -f "$_ixb_real" ] || continue
-    ln -sfn "$_ixb_real" "/System/Index/bin/${_ixb##*/}"
-  done
-  for _ixl in /System/Links/Libraries/*; do
-    [ -e "$_ixl" ] || continue
-    _ixl_real=$(readlink -f "$_ixl" 2>/dev/null)
-    [ -n "$_ixl_real" ] && [ -e "$_ixl_real" ] || continue
-    ln -sfn "$_ixl_real" "/System/Index/lib/${_ixl##*/}"
-  done
-  for _ixh in /System/Links/Headers/*; do
-    [ -e "$_ixh" ] || continue
-    _ixh_real=$(readlink -f "$_ixh" 2>/dev/null)
-    [ -n "$_ixh_real" ] && [ -e "$_ixh_real" ] || continue
-    ln -sfn "$_ixh_real" "/System/Index/include/${_ixh##*/}"
-  done
+
+  if [ -d /System/Links/Executables ]; then
+    for _iv in /System/Links/Executables/*; do
+      [ -e "$_iv" ] || continue
+      _iv_real=$(readlink -f "$_iv" 2>/dev/null)
+      [ -n "$_iv_real" ] && [ -f "$_iv_real" ] || continue
+      ln -sfn "$_iv_real" "/System/Index/bin/${_iv##*/}"
+    done
+  fi
+
+  if [ -d /System/Links/Headers ]; then
+    for _iv in /System/Links/Headers/*; do
+      [ -e "$_iv" ] || continue
+      _iv_real=$(readlink -f "$_iv" 2>/dev/null)
+      [ -n "$_iv_real" ] && [ -e "$_iv_real" ] || continue
+      ln -sfn "$_iv_real" "/System/Index/include/${_iv##*/}"
+    done
+  fi
+
+  if [ -d /System/Links/Libraries ]; then
+    # GATE: when mirroring the shared-library view, never mirror the self-built
+    # Glibc C runtime objects (libc/libm/libpthread/ld-linux/... AND their
+    # unversioned NSS/extra tails) out of /Programs/Glibc. Runner injects
+    # /System/Index/lib into LD_LIBRARY_PATH for every sandboxed process, and a
+    # host-linked helper (sed/find/make from /usr, PT_INTERP = host ld.so) that
+    # resolves libc.so.6 there would execute under the self-built libc -> the
+    # exact "Segmentation fault" cascade. Non-Glibc libraries (libbfd, libgmp,
+    # libz, ...) stay mirrored so the sandboxed toolchain still finds them.
+    for _iv in /System/Links/Libraries/*; do
+      [ -e "$_iv" ] || continue
+      _iv_real=$(readlink -f "$_iv" 2>/dev/null)
+      [ -n "$_iv_real" ] && [ -e "$_iv_real" ] || continue
+      case "$_iv_real" in
+        /Programs/Glibc/*)
+          case "${_iv##*/}" in
+            ld-linux*|ld-*.so*|ld.so*|libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|libutil.so*|libresolv.so*|libnss_*|libnsl.so*|libcrypt.so*|libBrokenLocale*|libanl.so*|libthread_db*|libmvec.so*|librpcsvc*|libnss_compat*)
+              continue ;;
+          esac
+          ;;
+      esac
+      ln -sfn "$_iv_real" "/System/Index/lib/${_iv##*/}"
+    done
+  fi
+
+  # Restore the caller's LD_LIBRARY_PATH after the host-safe mirroring phase.
+  if [ -n "$_saved_ldlibpath" ]; then
+    export LD_LIBRARY_PATH="$_saved_ldlibpath"
+  else
+    unset LD_LIBRARY_PATH
+  fi
+}
+
+# The Glibc 2.30 recipe's default sysconf file carries exactly the single line
+# "/System/Links/Libraries" (verified in the recipe tree). Compile's install
+# pipeline copies that default to /etc/ld.so.conf (program Settings tree +
+# UpdateSettings) BEFORE SymlinkProgram re-runs the freshly built (self-built)
+# ldconfig, so with the stock default the SYSTEM cache would map libc.so.6,
+# libm.so.6, ... to the self-built binaries. Every host /usr process that forks
+# another binary afterwards (find/sed/tee/cp/fixdirs/bash children - all
+# PT_INTERP = host /lib64/ld-linux-x86-64.so.2) resolves libc through that cache
+# and continues under the foreign libc: GLIBC_PRIVATE/ABI symbol mismatch -> the
+# whole "Segmentation fault" cascade from the VM bootstrap log (SymlinkProgram
+# line 203, Functions/Log line 64, PrepareProgram, GoboLinux:172, ...). Fix at
+# the source: rewrite BOTH /etc/ld.so.conf and the recipe default to a HOST-ONLY
+# cache (Debian multiarch via its standard conf.d include; NO
+# /System/Links/Libraries entry at all - that dir must stay out of the cache so
+# the self-built glibc objects can never shadow host libc there). The self-built
+# libc remains reachable exactly where it should be: at compile time through
+# LIBRARY_PATH (/System/Links/Libraries = the link search path pass 2 and user
+# recipes read) and at runtime through the DT_RPATH LD_RUN_PATH bakes into every
+# rebuilt binary below. idempotent; safe on reruns and after interrupted runs.
+_gobo_host_first_ldcache(){
+  local _ldconf_file="$1" _hldc _mach _multi
+  _mach=$(uname -m 2>/dev/null)
+  case "$_mach" in
+    aarch64) _multi=aarch64-linux-gnu ;;
+    arm*)    _multi=arm-linux-gnueabihf ;;
+    *)       _multi=x86_64-linux-gnu ;;
+  esac
+  if ! printf '%s\n' 'include /etc/ld.so.conf.d/*.conf' '/usr/local/lib' '/lib' '/usr/lib' > "$_ldconf_file" 2>/dev/null; then
+    # target is likely a broken symlink left by an interrupted Gobo install
+    rm -f "$_ldconf_file"
+    printf '%s\n' 'include /etc/ld.so.conf.d/*.conf' '/usr/local/lib' '/lib' '/usr/lib' > "$_ldconf_file" 2>/dev/null || return 1
+  fi
+  _hldc=$(command -v ldconfig 2>/dev/null || echo /sbin/ldconfig)
+  if [ -x "$_hldc" ]; then
+    # Rebuild the cache with the HOST ldconfig, leading LD_LIBRARY_PATH with the
+    # host multiarch dir so the loader of ldconfig itself (a host /usr binary
+    # carrying no rpath) resolves HOST libc by env even if the current cache is
+    # already poisoned by a crashed run.
+    LD_LIBRARY_PATH="/usr/lib/$_multi:/lib/$_multi${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$_hldc" >/dev/null 2>&1 || \
+      echo -e "${C_YELLOW}!! host ldconfig failed - system cache may still be poisoned${C_RESET}"
+  else
+    echo -e "${C_YELLOW}!! host ldconfig not found - system cache not regenerated${C_RESET}"
+  fi
 }
 
 gobotoolchain_deploy(){
@@ -2068,6 +2168,43 @@ gobotoolchain_deploy(){
   # the LFS "glibc" chapter, and after that GCC 9.2.0 must be compiled a second
   # time so the toolchain links the self-built Glibc instead of the host one.
   _glibcRecipeVer=2.30
+  # GATE (permanent from this point on): the instant SymlinkProgram links the
+  # self-built libc.so.6 into /System/Links/Libraries, EVERY host /usr binary
+  # (find/sed/tee/cp/ldconfig/bash children - all PT_INTERP = host
+  # /lib64/ld-linux-x86-64.so.2) that still carries that dir on LD_LIBRARY_PATH
+  # resolves the just-built libc under the HOST loader -> GLIBC_PRIVATE/ABI
+  # symbol mismatch -> the whole "Segmentation fault" cascade from the bootstrap
+  # log (SymlinkProgram line 203, Log line 64, PrepareProgram, GoboLinux:172...).
+  # So the self-built libc must stay visible only on the LINK-TIME path
+  # (LIBRARY_PATH=/System/Links/Libraries, which pass 2 and the user recipes
+  # read) and in /Programs/Glibc/<ver>/lib (product runtime); it must NEVER sit
+  # on a run-time search path host-linked processes traverse. Strip the Gobo lib
+  # dirs out of LD_LIBRARY_PATH here and never restore them for the rest of this
+  # run: the Runner still injects /System/Index/lib into each sandboxed process
+  # itself, and _refresh_index_view's GATE keeps the self-built libc core objects
+  # out of that mirror, so sandboxed host tools keep host libc while the
+  # compile-time view (and pass-2 linking against the new libc) is untouched.
+  # The strip is unconditional - it must also cover the already-installed
+  # idempotent skip branch, because a pre-existing /Programs/Glibc tree ALREADY
+  # poisons /System/Links/Libraries (a repeat run without the strip would crash
+  # at the very first host command after the check).
+  LD_LIBRARY_PATH="$(printf '%s' "${LD_LIBRARY_PATH:-}" | awk -F: '{for(i=1;i<=NF;i++) if($i!="" && $i!="." && $i!="./" && $i!="/System/Links/Libraries" && $i!="/System/Index/lib"){printf "%s%s",(p?":":""),$i; p=1}}')"
+  export LD_LIBRARY_PATH
+  # Second half of the host-isolation gate: the LD_LIBRARY_PATH strip above is
+  # not enough by itself - the Glibc recipe's Resources/Defaults/Settings/
+  # ld.so.conf is JUST "/System/Links/Libraries"; Compile's install writes it
+  # over /etc/ld.so.conf before SymlinkProgram re-runs the (self-built)
+  # ldconfig, and then EVERY host binary would resolve libc.so.6/libm.so.6
+  # through the system cache instead of the (now stripped) env. Replace the
+  # stock recipe default AND the live /etc/ld.so.conf with a host-only cache
+  # and rebuild it with the HOST ldconfig, so neither this install nor any later
+  # SymlinkProgram ldconfig re-run can ever map the self-built glibc objects
+  # system-wide.
+  echo "  -- system ld.so.cache -> HOST-ONLY (self-built libc kept out of /etc/ld.so.conf: the cache cannot re-poison; it stays on LIBRARY_PATH + /Programs/Glibc/$_glibcRecipeVer/lib) ..."
+  _gobo_host_first_ldcache /etc/ld.so.conf
+  if [ -f /Data/Compile/Recipes/Glibc/$_glibcRecipeVer/Resources/Defaults/Settings/ld.so.conf ]; then
+    _gobo_host_first_ldcache /Data/Compile/Recipes/Glibc/$_glibcRecipeVer/Resources/Defaults/Settings/ld.so.conf
+  fi
   if [ -d "/Programs/Glibc/$_glibcRecipeVer" ] && [ -n "$(ls -A "/Programs/Glibc/$_glibcRecipeVer" 2>/dev/null)" ]; then
     echo "== bootstrap step skip (already built): Glibc $_glibcRecipeVer ..."
   else
@@ -2075,6 +2212,22 @@ gobotoolchain_deploy(){
     Compile -b --no-dependencies Glibc $_glibcRecipeVer || { echo -e "${C_RED}!! bootstrap Glibc failed${C_RESET}"; return 1; }
   fi
   [ -e /Programs/Glibc/Current ] || ln -sfn "/Programs/Glibc/$_glibcRecipeVer" /Programs/Glibc/Current
+  # Belt and braces: the Glibc install's own UpdateSettings/SymlinkProgram may
+  # have re-swapped /etc/ld.so.conf mid-install; re-enforce the host-only system
+  # cache so the very next host command cannot resolve the self-built libc.
+  _gobo_host_first_ldcache /etc/ld.so.conf
+  # Runtime anchoring for every binary/library linked from this point on: bake a
+  # DT_RPATH (GNU ld turns LD_RUN_PATH into -rpath; pass-1 binutils was linked
+  # without --enable-new-dtags, so the legacy DT_RPATH is emitted, which the
+  # dynamic loader ALSO applies to the transitive dependency closure - exactly
+  # what a hybrid toolchain needs) pointing at the self-built libc's own
+  # directory. Host tools carry no such path and keep resolving host libc
+  # through the host-only cache; Runner-scope builds additionally see
+  # /System/Index/lib (self-built libc cores excluded by _refresh_index_view's
+  # GATE). This survives into goboapp_compile, so user recipes get the same
+  # anchor for their products.
+  export LD_RUN_PATH="/Programs/Glibc/$_glibcRecipeVer/lib${LD_RUN_PATH:+:$LD_RUN_PATH}"
+  echo "  -- pass-2 link-time+run-time anchor: LD_RUN_PATH=/Programs/Glibc/$_glibcRecipeVer/lib (rebuilt toolchain + user recipes resolve self-built libc via DT_RPATH) ..."
 
   # GCC pass 2 (LFS order): now that the self-built Glibc is installed and
   # SymlinkProgram has linked its headers/libraries into /System/Links/Headers
@@ -2163,6 +2316,11 @@ gobotoolchain_deploy(){
   # Deploy part complete: release the staging workdir. Recipe compilation is
   # delegated to goboapp_compile (the -t goboapp[,recipes] entry point calls it
   # right after this function returns).
+  # Final pass: every pass-2 SymlinkProgram re-ran (self-built) ldconfig against
+  # the host-only /etc/ld.so.conf, so this is normally a no-op - but do it
+  # anyway so a run that crashed mid-pass-2 can never leave the host cache
+  # poisoned for the next attempt.
+  _gobo_host_first_ldcache /etc/ld.so.conf
   [ -n "$GOBOWORK" ] && rm -rf "$GOBOWORK"
   echo "goboapp deploy done"
   return 0
