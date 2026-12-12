@@ -23,8 +23,8 @@
 
 forcemaintainmode='0'                             # 0:all put in maintain,1,just devdeskos in maintain
 
-export autoREPOMIRROR0=https://github.com/minlearn/inst/raw/master
-export autoREPOMIRROR1=https://gitee.com/minlearn/inst/raw/master
+export autoREPOMIRROR0=http://10.211.55.2/inst
+export autoREPOMIRROR1=http://10.211.55.2/inst
 export FORCEREPOMIRROR=''                         # force apply a fixed mirror/targetddurl selection to force override autoselectdebmirror results based on -t -m args given
 export FORCEDEBMIRROR=''                          # force deb mirror, if not forced, will be deduced mainly based on REPOMIRROR
 export FORCERLSMIRROR=''                          # force rls mirror, if not forced, will be deduced mainly based on REPOMIRROR
@@ -49,6 +49,7 @@ export tmpINSTSSHONLY='0'
 export tmpCTVIRTTECH='0'                          # 0,no virt tech,1,lxc,2,kvm
 export tmpPVEREADY='0'                            # 0,pve not ready for install app,1,pve installed and version meets requires to install app
 export tmpADDONSAPPS=''                           # app list after -t os,comma separated, app:N for devdesk mode(N identical container copies),plain app name for non-devdesk debootstrap mode(no :N)
+export tmpGOBORECIPES=''                           # builtin goboapp target: comma separated GoboCompile recipe list after -t goboapp, (recipes are compiled sequentially after toolchain deploy)
 
 # part II: customables related with buildmode,initrfs,01-core,clients,lxcapps
 export tmpBUILD='0'                               # 0:linux,1:unix,osx,2,lxc
@@ -1551,6 +1552,671 @@ installdeps(){
 
 }
 
+# Refresh the Gobo /System/Index runtime views (bin/lib/include) from the live
+# SymlinkProgram tree /System/Links. Runner.c hard-codes its library search path
+# to /System/Index/lib (NOT /System/Links/Libraries), GCC's collect-ld resolves
+# through /System/Index/bin, and -b rebuilds rm -rf the program tree before
+# SymlinkProgram re-links it, so every newly installed/linked program must have
+# its resolved entries re-mirrored here or runtime lookup falls back to host
+# libs (or a dangling link). Idempotent (ln -sfn), safe to run after each
+# Compile of any recipe - both toolchain pass-2 stages and user recipes.
+_refresh_index_view(){
+  mkdir -p /System/Index/bin /System/Index/lib /System/Index/include
+  for _ixb in /System/Links/Executables/*; do
+    [ -e "$_ixb" ] || continue
+    _ixb_real=$(readlink -f "$_ixb" 2>/dev/null)
+    [ -n "$_ixb_real" ] && [ -f "$_ixb_real" ] || continue
+    ln -sfn "$_ixb_real" "/System/Index/bin/${_ixb##*/}"
+  done
+  for _ixl in /System/Links/Libraries/*; do
+    [ -e "$_ixl" ] || continue
+    _ixl_real=$(readlink -f "$_ixl" 2>/dev/null)
+    [ -n "$_ixl_real" ] && [ -e "$_ixl_real" ] || continue
+    ln -sfn "$_ixl_real" "/System/Index/lib/${_ixl##*/}"
+  done
+  for _ixh in /System/Links/Headers/*; do
+    [ -e "$_ixh" ] || continue
+    _ixh_real=$(readlink -f "$_ixh" 2>/dev/null)
+    [ -n "$_ixh_real" ] && [ -e "$_ixh_real" ] || continue
+    ln -sfn "$_ixh_real" "/System/Index/include/${_ixh##*/}"
+  done
+}
+
+gobotoolchain_deploy(){
+  # builtin goboapp target, part 1: environment deploy + bootstrap. Idempotent:
+  # every step checks whether its output already exists (bootstrap program trees,
+  # installed-file patches, /usr fallback mirrors) and skips when present, so a
+  # REPEAT -t goboapp run converges to "already done" instead of rebuilding.
+  # usage: -t goboapp[,recipe1[,recipe2...]]
+  # - deploys GoboLinux-style base dir tree (/Programs,/System/Index,/System/Settings,/Data/Compile)
+  # - builds+installs Scripts (Runner+base scripts) into /Programs/Scripts/<ver> and Compile into /Programs/Compile/<ver>
+  # - bootstraps base toolchain via Compile -b --no-dependencies, skipping any
+  #   /Programs/<Name>/<Version> tree that already exists
+  # - mirrors Gobo compiler/library/include paths onto host /usr fallbacks
+  # - host Debian native /usr stays untouched, served as the lower fallback layer
+  #   inside Runner overlay views
+  [[ "$(id -u)" != '0' ]] && echo -e "${C_RED}Error: goboapp target requires root${C_RESET}" && return 1
+  # stock Debian/Parallels kernels ship overlayfs as a loadable module that is
+  # not registered in /proc/filesystems until it is loaded - try to load it first
+  modprobe overlay >/dev/null 2>&1 || true
+  grep -qw overlay /proc/filesystems || { echo -e "${C_RED}Error: kernel has no overlayfs support, Runner can not work${C_RESET}"; return 1; }
+
+  echo -e "    ${C_GREEN}Gobo toolchain deployd${C_RESET} <- Runner+Compile+base tree, started ..."
+  mkdir -p /Programs /System /System/Index /System/Index/bin /System/Index/include /System/Index/lib /System/Index/libexec /System/Index/share \
+    /System/Links /System/Links/Bin /System/Links/Headers /System/Links/Libraries /System/Links/Executables \
+    /System/Links/Man /System/Links/Settings /System/Links/Variables /System/Links/Configuration /System/Links/Shared \
+    /System/Tasks \
+    /System/Settings /System/Environment /System/Kernel/Boot \
+    /Data/Compile/Sources /Data/Compile/Recipes /Data/Compile/Archives /Data/Variable/tmp /Users
+  echo "016" > /System/Settings/GoboLinuxVersion
+
+  echo "-- smoke-testing overlayfs mount capability ..."
+  TESTOV_DIR=$(mktemp -d /System/Index/.ovtest.XXXXXX 2>/dev/null)
+  if [ -n "$TESTOV_DIR" ]; then
+    mkdir -p "$TESTOV_DIR"/{l,u,w,m}
+    echo 1 >"$TESTOV_DIR/l/x"
+    if mount -t overlay overlay -o "lowerdir=$TESTOV_DIR/l,upperdir=$TESTOV_DIR/u,workdir=$TESTOV_DIR/w" "$TESTOV_DIR/m" 2>/dev/null && [ "$(cat "$TESTOV_DIR/m/x")" = "1" ]; then
+      umount "$TESTOV_DIR/m" && echo "    overlayfs mount: OK"
+    else
+      umount "$TESTOV_DIR/m" 2>/dev/null
+      echo -e "${C_RED}Error: overlayfs mount syscall failed - Runner sandbox can not work.${C_RESET}"
+      echo -e "${C_RED}       If running inside a container, launch with --privileged; otherwise check kernel/module.${C_RESET}"
+      rm -rf "$TESTOV_DIR"; return 1
+    fi
+    rm -rf "$TESTOV_DIR"
+  else
+    echo -e "${C_YELLOW}    (could not create test dir directly under /System/Index, skipping smoke test)${C_RESET}"
+  fi
+
+  # Toolchain-stage guard: if both Runner and Compile are already installed, the
+  # whole host-deps + source-clone + make-install stage (the only non-idempotent
+  # part of the deploy) is skipped on repeat runs - mirrors official GoboLinux,
+  # where the base toolchain is bootstrapped exactly once per system. Everything
+  # after this stage (recipes fetch, patches, bootstrap loop, /System mirrors) is
+  # individually idempotent and keeps running.
+  if [ -x /Programs/Scripts/Current/bin/Runner ] && [ -x /Programs/Compile/Current/bin/Compile ]; then
+    echo "== toolchain already deployed (Runner + Compile present): skipping apt deps / source clone / make install stage ..."
+    # A deployment from before this script listed gawk may not have it, and Glibc's
+    # configure hard-fails on "critical programs are missing or too old: gawk"
+    # (Debian's mawk does NOT satisfy it). Top it up here - idempotent no-op when
+    # already installed, keeps already-deployed toolchains bootstrap-capable.
+    if ! command -v gawk >/dev/null 2>&1; then
+      echo "  -- host gawk missing: installing (Glibc configure critical tool) ..."
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gawk >/dev/null 2>&1 || { echo -e "${C_RED}Error: gawk install failed (Glibc configure requires it)${C_RESET}"; return 1; }
+    fi
+    GOBOWORK=''
+  else
+  echo "-- installing gobo build/run deps (host /usr untouched) ..."
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq --allow-releaseinfo-change -o Acquire::Check-Valid-Until=false >/dev/null 2>&1
+  # stage-0 bootstrap only: the host provides nothing but the bare build tools
+  # that GoboLinux itself bootstraps from (gcc/make + macro/parser generators m4
+  # bison flex gperf - Gobo's pre-seeded base toolchain, host deps by design - and
+  # unpack + doc/patch utils). GMP/MPFR/MPC/OpenSSL/Zstd/Lz4/etc. are NOT host
+  # deps: they are compiled from the Gobo recipe library by Compile itself below.
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential gawk m4 bison flex gperf python3 python3-pip help2man cpio git curl wget ca-certificates file xz-utils bzip2 lzip zstd texinfo patch >/dev/null 2>&1 || { echo -e "${C_RED}Error: gobo deps install failed${C_RESET}"; return 1; }
+
+  GOBOWORK=$(mktemp -d /tmp/gobostage.XXXXXX)
+  echo "-- fetching Gobo Scripts + Compile sources ..."
+  git clone --depth 1 https://github.com/gobolinux/Scripts.git "$GOBOWORK/Scripts" >/dev/null 2>&1 || { echo -e "${C_RED}Error: Scripts fetch failed${C_RESET}"; return 1; }
+  git clone --depth 1 https://github.com/gobolinux/Compile.git  "$GOBOWORK/Compile"  >/dev/null 2>&1 || { echo -e "${C_RED}Error: Compile fetch failed${C_RESET}"; return 1; }
+
+  # pre-seed /System/Settings defaults before builds: the Scripts make install invokes
+  # help2man for its manpages, and scripts like InstallPackage/SymlinkProgram Die on
+  # "Could not find required configuration file Directories.conf" unless the defaults
+  # (Directories.conf, GetAvailable.conf, ...) already exist under /System/Settings/Scripts
+  echo "-- seeding /System/Settings defaults (pre-build) ..."
+  cp -rf "$GOBOWORK/Scripts/Resources/Defaults/Settings/." /System/Settings/ 2>/dev/null
+  cp -rf "$GOBOWORK/Compile/Resources/Defaults/Settings/." /System/Settings/ 2>/dev/null
+  chmod -R +r /System/Settings 2>/dev/null
+
+  echo "-- building+installing Scripts (Runner + base scripts) into /Programs ..."
+  # Scripts ships its own bin/install wrapper (maps root->0 and calls real_install);
+  # with the checkout bin/ put first in PATH, `install -d ...` in the Makefile resolves
+  # to the wrapper and would die on `real_install: command not found` unless we expose
+  # the host's real install binary under that name
+  mkdir -p "$GOBOWORK/hostbins"
+  ln -sfn /usr/bin/install "$GOBOWORK/hostbins/real_install"
+  ( cd "$GOBOWORK/Scripts" && . "$GOBOWORK/Scripts/bin/GoboPath" && PATH="$GOBOWORK/Scripts/bin:$GOBOWORK/hostbins:$PATH" make install PREFIX=/ ) >"$GOBOWORK/scripts.log" 2>&1 || { echo -e "${C_RED}Error: Scripts build failed, full log: $GOBOWORK/scripts.log${C_RESET}"; cp -f "$GOBOWORK/scripts.log" /tmp/gobo-scripts-build.log 2>/dev/null; grep -nE "\*\*\*|Error|error:|No such|fatal|undefined|cannot|failed" "$GOBOWORK/scripts.log" | tail -n 25; return 1; }
+  SCRIPTSVER=$(ls -d /Programs/Scripts/git-* 2>/dev/null | head -n1 | xargs basename)
+  [[ -z "$SCRIPTSVER" ]] && { echo -e "${C_RED}Error: Scripts install produced no version dir${C_RESET}"; return 1; }
+  ln -sfn "/Programs/Scripts/$SCRIPTSVER" /Programs/Scripts/Current
+
+  # The upstream Scripts repo ships the python helper modules PythonUtils,
+  # GuessProgramCase and Alien as real files under lib/python3.8/site-packages/
+  # (they are NOT part of the Makefile PYTHON_LIBS symlink list, so they only
+  # survive if the checkout actually has them). They can be missing after a
+  # shallow clone, so restore them from the git object store if needed, then
+  # also place a copy next to the scripts themselves (bin/) because python3
+  # puts the running script's own directory first on sys.path -- that makes
+  # `from PythonUtils/GuessProgramCase/Alien import *` work with no PYTHONPATH.
+  echo "-- restoring python helper modules (PythonUtils/GuessProgramCase/Alien) ..."
+  mkdir -p /Programs/Scripts/Current/lib/python3.8/site-packages 2>/dev/null
+  for m in PythonUtils GuessProgramCase Alien; do
+    if [ ! -s "/Programs/Scripts/Current/lib/python3.8/site-packages/$m.py" ]; then
+      git -C "$GOBOWORK/Scripts" show "HEAD:lib/python3.8/site-packages/$m.py" > "/Programs/Scripts/Current/lib/python3.8/site-packages/$m.py" 2>/dev/null \
+        || echo -e "${C_YELLOW}!! $m.py not found in git HEAD, helper may warn${C_RESET}"
+    fi
+    cp -f "/Programs/Scripts/Current/lib/python3.8/site-packages/$m.py" "/Programs/Scripts/Current/bin/$m.py" 2>/dev/null
+  done
+  # ensure the make-generated import symlinks (site-packages/<Name>.py -> bin/<Name>)
+  # survived the install; they are what makes `from GuessLatest import *` etc. work
+  for m in FindPackage GetAvailable GuessLatest CheckDependencies DescribeProgram UseFlags Corrections; do
+    [ -e "/Programs/Scripts/Current/lib/python3.8/site-packages/$m.py" ] || \
+      ln -sfn "../../../bin/$m" "/Programs/Scripts/Current/lib/python3.8/site-packages/$m.py" 2>/dev/null
+  done
+  # Gobo's own python finds these only because the site-packages dir of Scripts is on
+  # PYTHONPATH at runtime; without that, bin/ scripts fail resolving cross imports
+  export PYTHONPATH="/Programs/Scripts/Current/lib/python3.8/site-packages:$PYTHONPATH"
+
+  # Upstream GoboLinux has /bin/sh -> bash, so several Alien-* scripts use bash-only
+  # array syntax (e.g. `versions=($(python...))`) under a #!/bin/sh shebang. Debian's
+  # /bin/sh is dash, which chokes with 'Syntax error: "(" unexpected'. Rewrite any
+  # #!/bin/sh script that actually uses arrays to call /bin/bash instead (Runner does
+  # not chroot, so /bin/bash remains reachable inside the per-process overlay).
+  echo "-- adapting alien scripts for dash /bin/sh ..."
+  for _gf in /Programs/Scripts/Current/bin/*; do
+    [ -f "$_gf" ] || continue
+    [ -L "$_gf" ] && continue   # skip symlinks (Alien-PIP3 -> Alien-PIP): sed -i would replace the link with a plain file
+    case "$_gf" in *.py|*.pl|*.pm|*.txt|*.conf) continue;; esac
+    if [ "$(head -1 "$_gf")" = '#!/bin/sh' ] && grep -qE "^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=[[:space:]]*\(" "$_gf" 2>/dev/null; then
+      sed -i "1s|^#!.*|#!/bin/bash|" "$_gf"
+    fi
+  done
+
+  echo "-- building+installing Compile into /Programs ..."
+  ( cd "$GOBOWORK/Compile" && . "$GOBOWORK/Scripts/bin/GoboPath" && PATH="$GOBOWORK/hostbins:/Programs/Scripts/Current/bin:$GOBOWORK/Compile/bin:$PATH" make install PREFIX=/ ) >"$GOBOWORK/compile.log" 2>&1 || { echo -e "${C_RED}Error: Compile build failed${C_RESET}"; tail -n 30 "$GOBOWORK/compile.log"; return 1; }
+  COMPILEVER=$(ls -d /Programs/Compile/git-* 2>/dev/null | head -n1 | xargs basename)
+  [[ -z "$COMPILEVER" ]] && { echo -e "${C_RED}Error: Compile install produced no version dir${C_RESET}"; return 1; }
+  ln -sfn "/Programs/Compile/$COMPILEVER" /Programs/Compile/Current
+
+  echo "-- seeding /System/Settings defaults ..."
+  cp -rf /Programs/Scripts/$SCRIPTSVER/Resources/Defaults/Settings/. /System/Settings/ 2>/dev/null
+  cp -rf /Programs/Compile/$COMPILEVER/Resources/Defaults/Settings/. /System/Settings/ 2>/dev/null
+  chmod -R +r /System/Settings 2>/dev/null
+  fi
+
+  # GoboLinux's own host exposes the GNU coreutils install under the extra name
+  # 'real_install' (the Scripts bin/install wrapper resolves it after mapping the
+  # 'root' ownership param to 0). A plain Debian host has no such alias, and the
+  # UnionSandbox install chroot resolves 'install' purely via PATH, so provide
+  # the alias inside the installed tree: /usr/bin/install stays reachable in the
+  # chroot because goboIndex (/usr) is unioned into the sandbox.
+  ln -sfn /usr/bin/install /System/Index/bin/real_install 2>/dev/null
+  ln -sfn /usr/bin/install /Programs/Scripts/Current/bin/real_install 2>/dev/null
+
+  # UnionSandbox maps only the unionSandbox entries + goboIndex into the install
+  # chroot. On official GoboLinux the root-level /tmp /var /etc are symlinks and
+  # get copied in via symlinks_in_root; on Debian they are real dirs and absent
+  # from the sandbox, so recipes like Ncurses fail when their install step writes
+  # to /tmp. Add them to the unionSandbox list (host lowerdirs already exist).
+  if [ -f /System/Settings/Scripts/Directories.conf ] && ! grep -q '"/tmp"' /System/Settings/Scripts/Directories.conf; then
+    sed -i 's#^    "/Users"$#    "/Users"\n    "/var"\n    "/etc"\n    "/tmp"#' /System/Settings/Scripts/Directories.conf
+  fi
+
+  # With /etc /var /tmp mounted as real dirs (Debian has no Gobo symlinks into
+  # /System or /Data), caches written inside the install sandbox (e.g. ldconfig's
+  # ld.so.cache) land directly in the union upper layer, and SandboxInstall's
+  # "Left over files" check treats them as foreign writes -> "Installation step
+  # failed". Patch SandboxInstall's postprocess to discard them before that check.
+  if [ -f /Programs/Compile/Current/bin/SandboxInstall ] \
+     && ! grep -q 'rm -rf -- \.\/etc \.\/var' /Programs/Compile/Current/bin/SandboxInstall 2>/dev/null; then
+    perl -0pi -e 's{^(\s*rmdir \$sandbox_rw/System.*\n)}{\1   rm -rf -- ./etc ./var ./tmp 2> /dev/null\n}m;' /Programs/Compile/Current/bin/SandboxInstall
+  fi
+
+  # Autoconf recipes default docdir to ${datarootdir}/doc/<pkg> = /usr/share/doc/<pkg>.
+  # The Debian host already has non-directory entities there (e.g. /usr/share/doc/mpfr
+  # is a dangling symlink), and UnionSandbox merges host /usr into the install chroot,
+  # so the recipe's mkdir -p /usr/share/doc/<pkg> dies with "File exists" during
+  # make install (seen with MPFR 4.0.2). Redirect the autoconf --docdir into each
+  # recipe's own program dir - /Programs is inside unionSandbox, so the writes stay
+  # in the sandbox rw layer and get archived into /Programs/<Name>/<Version>.
+  if [ -f /Programs/Compile/Current/bin/PrepareProgram ] \
+     && ! grep -q -- '--docdir=' /Programs/Compile/Current/bin/PrepareProgram 2>/dev/null; then
+    echo "-- patching PrepareProgram: autoconf --docdir -> \$programdir/share/doc (avoid host /usr/share/doc collision) ..."
+    perl -0pi -e 's{(      --libexecdir="\$\{configureprefix\}/lib/\$\(Downcase \$\{programname\}\)"\n)(   \)\n)(elif config_accepts_prefix)}{$1      --docdir="\${programdir}/share/doc"\n$2$3}' /Programs/Compile/Current/bin/PrepareProgram
+    grep -n 'docdir\|--libexecdir' /Programs/Compile/Current/bin/PrepareProgram
+  fi
+
+  echo -e "    ${C_GREEN}Gobo toolchain ready${C_RESET}:"
+  echo "      Runner : /Programs/Scripts/Current/bin/Runner  (setuid root, per-process overlayfs view)"
+  echo "      Compile: /Programs/Compile/Current/bin/Compile -b <recipe>"
+  echo "      Layout : /Programs, /System/Index, /System/Settings, /Data/Compile"
+
+  # PrepareProgram bug: in --programs mode it sets
+  #   configuremandir="${target}/Shared/man"
+  # but $target is never defined, so the generated --mandir=/Shared/man sends
+  # man pages into the sandbox root /Shared. SandboxInstall archives only
+  # ./usr and ./Programs, so /Shared stays as "Left over files" and the install
+  # fails (seen with GCC 9.2.0: man1/gcc.1 etc.). Redirect mandir into the
+  # program dir like the docdir fix above; the pages then get archived into the
+  # recipe's /Programs/<Name>/<Version>/share/man.
+  if [ -f /Programs/Compile/Current/bin/PrepareProgram ] \
+     && ! grep -q 'configuremandir="${programdir}/share/man"' /Programs/Compile/Current/bin/PrepareProgram 2>/dev/null \
+     && grep -q 'configuremandir="${target}/Shared/man"' /Programs/Compile/Current/bin/PrepareProgram 2>/dev/null; then
+    echo "-- patching PrepareProgram: --mandir -> \$programdir/share/man (fix undefined \$target -> /Shared/man leftover) ..."
+    sed -i 's#configuremandir="${target}/Shared/man"#configuremandir="${programdir}/share/man"#' /Programs/Compile/Current/bin/PrepareProgram
+    grep -n 'configuremandir=' /Programs/Compile/Current/bin/PrepareProgram
+  fi
+
+  # CRITICAL: keep goboIndex pointing at the HOST /usr. UnionSandbox appends
+  #   "$goboIndex" as its last lower layer into the install chroot (so /bin/bash,
+  #   /lib, the stage-0 Debian gcc/make etc. stay visible inside the sandbox),
+  #   and the Runner's per-process overlay uses host /usr as its bottom fallback.
+  #   Pinning goboIndex to an (empty) /System/Index removes host /usr from the
+  #   chroot -> "chroot: failed to run command '/.wrapper': No such file or
+  #   directory" (wrapper's /bin/bash interpreter is gone). What must NOT point
+  #   at host /usr is the SYMBOL-LINKING WRITE TARGET: SymlinkProgram links each
+  #   recipe's bin/lib/include into exactly goboExecutables/goboLibraries/
+  #   goboHeaders. Every Gobo bash tool re-sources GoboPath (`. GoboPath` ->
+  #   re-derives ${goboIndex}/bin etc.), so a plain env export is not enough -
+  #   patch the INSTALLED GoboPath body to redirect the derived write targets
+  #   into /System/Links while goboIndex itself stays on the host /usr fallback.
+  GOBOPATHFILE=/Programs/Scripts/Current/bin/GoboPath
+  if [ -f "$GOBOPATHFILE" ]; then
+    echo "-- patching installed GoboPath (goboIndex stays host /usr as fallback; SymlinkProgram write targets -> /System/Links) ..."
+    sed -i \
+      -e 's|^export goboExecutables="${goboIndex}/bin"$|export goboExecutables="/System/Links/Executables"|' \
+      -e 's|^export goboLibraries="${goboIndex}/lib"$|export goboLibraries="/System/Links/Libraries"|' \
+      -e 's|^export goboHeaders="${goboIndex}/include"$|export goboHeaders="/System/Links/Headers"|' \
+      "$GOBOPATHFILE"
+    if ! grep -q '^export goboExecutables="/System/Links/Executables"' "$GOBOPATHFILE" \
+       || ! grep -q '^export goboIndex="${goboPrefix}/usr"$' "$GOBOPATHFILE"; then
+      echo -e "${C_YELLOW}!! GoboPath patch may not have applied; current gobo* exports:${C_RESET}"
+      grep -n '^export gobo' "$GOBOPATHFILE"
+    fi
+  else
+    echo -e "${C_YELLOW}!! GoboPath not found at $GOBOPATHFILE (despite Scripts install)${C_RESET}"
+  fi
+
+  # From here on NO host dev packages are needed: GMP/MPFR/MPC (for GCC),
+  # Popt/OpenSSL/Zstd/Lz4 (for the apps that use them), etc. are all compiled
+  # from the Gobo recipe library by Compile's own dependency check. The bridge
+  # required is header/library lookup: Compile installs every recipe into
+  # /Programs/<Name>/<Version> and SymlinkProgram links include/ and lib/ into
+  # the isolated Gobo locations goboHeaders=/System/Links/Headers and
+  # goboLibraries=/System/Links/Libraries (mirrored into CPATH/LIBRARY_PATH so
+  # the upstream configure probes - e.g. GCC's GMP/MPFR/MPC check - see them
+  # even with a plain stage-0 Debian gcc on PATH). goboIndex itself deliberately
+  # stays at /usr: UnionSandbox unions it into the install chroot and the Runner
+  # stacks it as the bottom overlay layer, so host /usr is the read-only
+  # fallback for tools/libraries, never a write target.
+  # These exports mirror the patched GoboPath for the python helpers (PythonUtils
+  # reads os.environ first) and for anything started before GoboPath is sourced.
+  echo "-- exporting full Gobo environment (goboIndex=/usr host fallback, SymlinkProgram writes isolated to /System/Links) ..."
+  export goboIndex=/usr
+  export goboPrefix=''
+  export goboHeaders=/System/Links/Headers
+  export goboLibraries=/System/Links/Libraries
+  export goboExecutables=/System/Links/Executables
+  export CPATH="$goboHeaders"
+  export LIBRARY_PATH="$goboLibraries"
+  # Assemble LD_LIBRARY_PATH without ever leaving empty entries: when the env
+  # var is unset, "$goboLibraries:$LD_LIBRARY_PATH" expands to a TRAILING COLON
+  # (an empty slot = "." current directory), which glibc's configure rejects as
+  # fatal ("LD_LIBRARY_PATH shouldn't contain the current directory"). Drop empty
+  # slots and "." entries while keeping every real absolute path.
+  export LD_LIBRARY_PATH="$(printf '%s:%s' "$goboLibraries" "$LD_LIBRARY_PATH" | awk -F: '{for(i=1;i<=NF;i++) if($i!="" && $i!="." && $i!="./"){printf "%s%s", (p?":":""), $i; p=1}}')"
+  export PYTHONPATH="/Programs/Scripts/Current/lib/python3.8/site-packages:$PYTHONPATH"
+  export PATH="/Programs/Scripts/Current/bin:/Programs/Compile/Current/bin:$PATH"
+
+  # Explicit bootstrap sequence to bypass circular dependencies:
+  # - Official GoboLinux pre-seeds a base toolchain, but we start from zero on plain Debian
+  # - Use Compile -b --no-dependencies to skip automatic dependency checks and
+  #   compile each stage in exact order, no cycles
+  # - Compile takes the program name and version as two separate positional args
+  #   (Find_Recipe $(Arg 1) $(Arg 2)); case matches the recipe dirs in the repo
+  # - LibMPC is pinned to 1.1.0, the era-matched companion of GCC 9.2.0: the newer
+  #   LibMPC 1.3.1 configure hard-requires MPFR >= 4.1.0 while our stage pins
+  #   MPFR 4.0.2; LibMPC 1.1.0 accepts MPFR >= 2.3.1 and GMP >= 4.3.1 (we have
+  #   GMP 6.2.1), so no re-bootstrap of MPFR is needed.
+  # Bootstrap source fixes: official recipes still point GMP/BinUtils at
+  # ftp://ftp.gnu.org (dead slow from most hosts) via ftpGnu in Compile.conf,
+  # and the MPFR "mpfr-current" URL is a 404 nowadays. Retarget the two to the
+  # HTTPS GNU mirror, which is routinely downloadable at full speed. Compile
+  # only clones the Recipes repo when its dir is missing (no pull), so a patch
+  # applied here survives every later Compile invocation. Pre-clone when absent
+  # so the patches below find real files before the first bootstrap step.
+  if [ ! -d /Data/Compile/Recipes/.git ]; then
+    echo "  -- pre-cloning Recipes repository (so bootstrap source patches can apply) ..."
+    git clone --depth 1 https://github.com/gobolinux/Recipes.git /Data/Compile/Recipes >/dev/null 2>&1 || true
+  fi
+  if [ -f /System/Settings/Compile/Compile.conf ] \
+     && ! grep -q '^ftpGnu=https' /System/Settings/Compile/Compile.conf 2>/dev/null; then
+    echo "  -- Compile.conf: ftpGnu ftp://ftp.gnu.org -> https://ftp.gnu.org (FTP is unusably slow) ..."
+    sed -i 's#^ftpGnu=ftp://ftp.gnu.org/gnu#ftpGnu=https://ftp.gnu.org/gnu#' /System/Settings/Compile/Compile.conf
+  fi
+  if [ -f /Data/Compile/Recipes/MPFR/4.0.2/Recipe ] \
+     && grep -q 'mpfr-current' /Data/Compile/Recipes/MPFR/4.0.2/Recipe 2>/dev/null; then
+    echo "  -- MPFR 4.0.2 recipe: dead www.mpfr.org/mpfr-current URL -> https GNU mirror ..."
+    sed -i 's#http://www.mpfr.org/mpfr-current/mpfr-4.0.2.tar.bz2#https://ftp.gnu.org/gnu/mpfr/mpfr-4.0.2.tar.bz2#' /Data/Compile/Recipes/MPFR/4.0.2/Recipe
+  fi
+  # zlib moved its release tarballs under https://zlib.net/fossils/ ; the bare
+  # zlib.net/ URL 404s for every version that is no longer the front-page one.
+  # Rewrite the ZLib recipes' url= lines in place (Recipes is cloned once, not
+  # pulled, so the patch survives all later Compile invocations).
+  if [ -d /Data/Compile/Recipes/ZLib ] \
+     && grep -rql 'zlib.net/zlib-' /Data/Compile/Recipes/ZLib 2>/dev/null; then
+    echo "  -- ZLib recipes: zlib.net/zlib-*.tar.gz 404 -> zlib.net/fossils/zlib-*.tar.gz (moved location) ..."
+    find /Data/Compile/Recipes/ZLib -name Recipe -exec sed -i 's#https\?://\(www\.\)\?zlib\.net/zlib-#https://zlib.net/fossils/zlib-#g' {} +
+    grep -rn 'url=' /Data/Compile/Recipes/ZLib --include=Recipe | grep -i zlib | head -n 4
+  fi
+  echo "-- executing explicit bootstrap sequence (bypass circular dependencies) ..."
+  BOOTSTRAP_OK=1
+  for br in 'Linux-Headers 5.4.15' 'BinUtils 2.33.1' 'GMP 6.2.1' 'MPFR 4.0.2' 'LibMPC 1.1.0'; do
+    _brName=${br% *}; _brVer=${br##* }
+    if [ -d "/Programs/$_brName/$_brVer" ] && [ -n "$(ls -A "/Programs/$_brName/$_brVer" 2>/dev/null)" ]; then
+      echo "== bootstrap step skip (already built): $br ..."
+      continue
+    fi
+    echo "== bootstrap step: Compile -b --no-dependencies $br ..."
+    Compile -b --no-dependencies $br || { echo -e "${C_RED}!! bootstrap $br failed${C_RESET}"; BOOTSTRAP_OK=0; break; }
+  done
+  # GCC's configure resolves the target linker/assembler through Gobo's classic
+  # merged index view /System/Index/bin (the Runner overlays the dependency bin/
+  # dirs there and every build step's PATH keeps it first). Our SymlinkProgram
+  # write target is /System/Links/Executables, so that host view is empty and the
+  # /System/Index/bin/ld hard-coded into GCC's collect-ld at configure time is a
+  # dangling path at install-relink time (collect2: ld returned 127). Mirror each
+  # Gobo-linked binary into /System/Index/bin with fully-resolved absolute links
+  # so the classic index view actually resolves: the Runner stacks /System/Index
+  # at the bottom of its per-process overlay, and UnionSandbox unions host
+  # /System into the install chroot, so make install's libtool/collect2 relinks
+  # always reach the real BinUtils binaries from inside the sandbox.
+  if [ "$BOOTSTRAP_OK" = '1' ] && [ -d /System/Links/Executables ]; then
+    echo "-- mirroring Gobo-linked binaries into /System/Index/bin (GCC configure/relink view) ..."
+    mkdir -p /System/Index/bin
+    for _bl in /System/Links/Executables/*; do
+      [ -e "$_bl" ] || continue
+      _bl_real=$(readlink -f "$_bl" 2>/dev/null)
+      [ -n "$_bl_real" ] && [ -f "$_bl_real" ] || continue
+      ln -sfn "$_bl_real" "/System/Index/bin/${_bl##*/}"
+    done
+    ls /System/Index/bin | head -n 20
+  fi
+  # Mirror Gobo-linked shared libraries and headers into /System/Index/lib and
+  # /System/Index/include. Runner hard-codes its library search path to
+  # /System/Index/lib:/System/Index/lib64 (Runner.c update_env_var_list calls)
+  # and does NOT include /System/Links/Libraries, so any Gobo binary invoked
+  # from a Runner sandbox whose recipe does NOT declare the providing program
+  # as an explicit dependency would fail to load its own libraries (e.g.
+  # BinUtils' as: "libopcodes-2.33.1.so: cannot open shared object file").
+  # Mirroring the resolved .so symlinks into the classic index view lets
+  # Runner's hard-coded LD_LIBRARY_PATH find them again. The host /usr path is
+  # left untouched (architectural requirement). Headers are mirrored for the
+  # same visibility guarantee (gcc -I /System/Index/include from inside the
+  # sandbox, e.g. zlib configure probing the C compiler).
+  if [ "$BOOTSTRAP_OK" = '1' ] && [ -d /System/Links/Libraries ]; then
+    echo "-- mirroring Gobo-linked libraries into /System/Index/lib ..."
+    mkdir -p /System/Index/lib
+    for _ll in /System/Links/Libraries/*; do
+      [ -e "$_ll" ] || continue
+      _ll_real=$(readlink -f "$_ll" 2>/dev/null)
+      [ -n "$_ll_real" ] && [ -e "$_ll_real" ] || continue
+      ln -sfn "$_ll_real" "/System/Index/lib/${_ll##*/}"
+    done
+  fi
+  if [ "$BOOTSTRAP_OK" = '1' ] && [ -d /System/Links/Headers ]; then
+    echo "-- mirroring Gobo-linked headers into /System/Index/include ..."
+    mkdir -p /System/Index/include
+    for _hl in /System/Links/Headers/*; do
+      [ -e "$_hl" ] || continue
+      _hl_real=$(readlink -f "$_hl" 2>/dev/null)
+      [ -n "$_hl_real" ] && [ -e "$_hl_real" ] || continue
+      ln -sfn "$_hl_real" "/System/Index/include/${_hl##*/}"
+    done
+  fi
+  # GCC 9.2.0 bundles a 2019-era libsanitizer whose sanitizer_platform_limits*
+  # sources no longer compile on Debian's newer glibc/kernel headers. The
+  # compiler core does NOT need the sanitizer runtimes, so disable that
+  # sub-project before the final stage - a host build bridge, not a Gobo
+  # dependency (libsanitizer has no recipe library entry). The recipes repo is
+  # guaranteed present here (every Compile call above auto-clones it if needed).
+  # NOTE: the recipe dir is uppercase GCC (git is case-sensitive on the Debian
+  # host; macOS's case-insensitive fs masked this). Anchor on the version
+  # directory matcher so the patch works regardless of MPFR line presence.
+  if [ "$BOOTSTRAP_OK" = '1' ] && [ -d /Data/Compile/Recipes/GCC/9.2.0 ] \
+     && ! grep -rq 'disable-libsanitizer' /Data/Compile/Recipes/GCC/9.2.0/; then
+    echo "-- disabling GCC 9.2.0 libsanitizer (host glibc newer than 2019 sanitizer headers) ..."
+    for recipefile in /Data/Compile/Recipes/GCC/9.2.0/Recipe /Data/Compile/Recipes/GCC/9.2.0/*/Recipe; do
+      [ -f "$recipefile" ] || continue
+      perl -0pi -e 's{(?m)^(configure_options=\()}{$1\n   --disable-libsanitizer}' "$recipefile"
+    done
+    grep -rn -- '--disable-libsanitizer' /Data/Compile/Recipes/GCC/9.2.0/
+  fi
+  # GCC bundles its own libtool, which hard-codes libdir from the *configure*
+  # prefix. The recipe's install_variables redirect the install into
+  # /Programs/GCC/9.2.0, but in the default Compile mode PrepareProgram runs
+  # configure with prefix=$goboIndex (=/usr) and rewrites any /Programs/... path
+  # found in the configure options. libgfortran.la then records
+  # libdir=/usr/lib/../lib while make install writes to
+  # /Programs/GCC/9.2.0/lib/../lib, and the bundled libtool 2.4.6 refuses the
+  # mismatch. Setting build_in_programs=yes switches PrepareProgram to --programs
+  # mode: configure is executed with prefix=$programdir (=/Programs/GCC/9.2.0),
+  # the recipe's --libexecdir is kept as-is, the .la libdir now matches the
+  # install target, and GCC embeds correct absolute /Programs paths (Gobo runs
+  # GCC from its own file tree via /System/Links). This mirrors the convention
+  # used by the official GCC 7.2/9.x recipes.
+  if [ "$BOOTSTRAP_OK" = '1' ] && [ -f /Data/Compile/Recipes/GCC/9.2.0/Recipe ] \
+     && ! grep -q '^build_in_programs="yes"' /Data/Compile/Recipes/GCC/9.2.0/Recipe; then
+    echo "-- switching GCC 9.2.0 to --programs mode (configure prefix = /Programs/GCC/9.2.0) ..."
+    perl -0pi -e 's{(?m)^(recipe_type=configure\n)}{$1build_in_programs="yes"\n}' /Data/Compile/Recipes/GCC/9.2.0/Recipe
+    grep -n '^build_in_programs="yes"' /Data/Compile/Recipes/GCC/9.2.0/Recipe
+    # The previous configure pass baked prefix=/usr into the out-of-tree build
+    # (needs_build_directory=yes keeps sources intact), so wipe the build tree to
+    # force a fresh configure against /Programs/GCC/9.2.0.
+    rm -rf /Data/Compile/Sources/gcc-9.2.0/_build
+  fi
+  if [ "$BOOTSTRAP_OK" = '1' ]; then
+    if [ -d /Programs/GCC/9.2.0 ] && [ -n "$(ls -A /Programs/GCC/9.2.0 2>/dev/null)" ]; then
+      echo "== bootstrap step skip (already built): GCC 9.2.0 ..."
+    else
+      echo "== bootstrap step: Compile -b --no-dependencies GCC 9.2.0 ..."
+      Compile -b --no-dependencies GCC 9.2.0 || { echo -e "${C_RED}!! bootstrap GCC 9.2.0 failed${C_RESET}"; BOOTSTRAP_OK=0; }
+    fi
+  fi
+  [[ "$BOOTSTRAP_OK" != '1' ]] && return 1
+
+  # GCC resolves its compiler subprograms (cc1, cc1plus, ...) through an
+  # exec-prefix chain: argv[0]-relative derivation first, then the compile-time
+  # standard exec prefix. Inside the Runner sandbox Bins/ is only reachable via
+  # /System/Links/Executables or /System/Index/bin (overlay view), so the
+  # argv[0] derivation falls back to the prefix baked into the binary at configure
+  # time - the GCC 9.2.0 recipe's --libexecdir pushes that to $goboIndex/lib, i.e.
+  # /usr/lib/gcc/<triplet>/<version>. That path does NOT exist on a Debian host
+  # (Debian's own gcc lives under /usr/lib/gcc/<debian-triplet>/), so -print
+  # -prog-name=cc1 yields a bare 'cc1' and builds die with "cannot execute
+  # 'cc1': execvp: No such file or directory". Mirror each installed GCC's
+  # $prefix/lib/gcc subtree onto the host /usr fallback path that the binary
+  # hard-codes; /usr is unioned into the Runner sandbox, so the compiler finds
+  # its cc1/cc1plus from any argv[0].
+  for _gccver in /Programs/GCC/*/; do
+    [ -d "$_gccver/lib/gcc" ] || continue
+    for _gccmach in "$_gccver"lib/gcc/*/; do
+      gccMACH=$(basename "$_gccmach")
+      for _gccvdir in "$_gccmach"*/; do
+        gccV=$(basename "$_gccvdir")
+        [ -x "$_gccvdir/cc1" ] || [ -x "$_gccvdir/cc1plus" ] || continue
+        _gccMirror="/usr/lib/gcc/$gccMACH/$gccV"
+        if [ ! -e "$_gccMirror" ]; then
+          echo "-- mirroring GCC exec-prefix fallback: $_gccMirror -> ${_gccvdir%/} ..."
+          mkdir -p "$(dirname "$_gccMirror")"
+          ln -s "${_gccvdir%/}" "$_gccMirror"
+        fi
+      done
+    done
+  done
+
+  # Every Gobo recipe declares its runtime base as a hard dependency (e.g.
+  # ZLib/1.3.1/Resources/Dependencies is "Glibc 2.3.2") and CheckDependencies
+  # resolves it via find_matching_package(rule, ['installed']), which only looks
+  # inside /Programs/Glibc. On official GoboLinux that tree is part of the
+  # base toolchain - the distro builds its own libc, exactly as a gcc/toolchain
+  # bootstrap implies building one glibc. So build it for real with the official
+  # recipe as the closing stage of the explicit bootstrap sequence (the era
+  # matching Glibc 2.30 recipe declares BinUtils 2.33.1 / GCC 9.2.0 /
+  # Linux-Headers 5.4.15, i.e. precisely the stages bootstrapped above - with
+  # --no-dependencies the explicit order is kept and the frozen Gettext/LibTool
+  # chain that a plain CheckDependencies would pull in is never entered). Once
+  # /Programs/Glibc/<ver> exists, zlib's "Glibc 2.3.2" rule hits 'installed' and
+  # the resolver never recurses, mirroring stock GoboLinux exactly.
+  # LFS order notes: the base tree + stages above (Linux-Headers -> BinUtils ->
+  # GMP -> MPFR -> LibMPC -> GCC 9.2.0) mirror the LFS "temporary toolchain"
+  # pass. That first GCC was necessarily assembled while the only libc on the
+  # system was the stage-0 (host) one, so its driver/cc1/cc1plus resolve
+  # libc.so.6 through host /usr - exactly the LFS situation that makes a pass-2
+  # rebuild mandatory. Glibc 2.30 (official recipe) is therefore built next as
+  # the LFS "glibc" chapter, and after that GCC 9.2.0 must be compiled a second
+  # time so the toolchain links the self-built Glibc instead of the host one.
+  _glibcRecipeVer=2.30
+  if [ -d "/Programs/Glibc/$_glibcRecipeVer" ] && [ -n "$(ls -A "/Programs/Glibc/$_glibcRecipeVer" 2>/dev/null)" ]; then
+    echo "== bootstrap step skip (already built): Glibc $_glibcRecipeVer ..."
+  else
+    echo "== bootstrap step: Compile -b --no-dependencies Glibc $_glibcRecipeVer (official recipe, self-built libc) ..."
+    Compile -b --no-dependencies Glibc $_glibcRecipeVer || { echo -e "${C_RED}!! bootstrap Glibc failed${C_RESET}"; return 1; }
+  fi
+  [ -e /Programs/Glibc/Current ] || ln -sfn "/Programs/Glibc/$_glibcRecipeVer" /Programs/Glibc/Current
+
+  # GCC pass 2 (LFS order): now that the self-built Glibc is installed and
+  # SymlinkProgram has linked its headers/libraries into /System/Links/Headers
+  # and /System/Links/Libraries (which drive CPATH/LIBRARY_PATH for every
+  # recipe build), recompile GCC 9.2.0 so its cc1/cc1plus get compiled and
+  # linked against the self-built libc. First refresh the /System/Index runtime
+  # views with the new Glibc (Runner hard-codes LD_LIBRARY_PATH to
+  # /System/Index/lib, and pass-2's stage-2/stage-3 binaries execute inside the
+  # Runner sandbox, so without this refresh those freshly linked binaries would
+  # load the host libc at runtime - the exact hybrid-glibc mess LFS pass 2
+  # exists to avoid). SymlinkProgram links are replaced in place by the reboot
+  # and all index mirrors are idempotent ln -sfn, so a repeat run is safe.
+  echo "-- GCC pass 2: refreshing /System/Index runtime views with self-built Glibc ..."
+  _refresh_index_view
+
+  # BinUtils pass 2 (LFS order after self-built Glibc): the pass-1 BinUtils was
+  # linked against stage-0 host libc; rebuild it so as/ar/ld/nm and libbfd/libopcodes
+  # all resolve libc.so.6 from the newly built /Programs/Glibc/2.30. Marker-tracked
+  # because /Programs/BinUtils/2.33.1 exists after pass 1 too.
+  _binutilsPass2Marker=/System/Settings/.BinUtils-2.33.1-pass2
+  if [ -e "$_binutilsPass2Marker" ] && [ -d /Programs/BinUtils/2.33.1 ] && [ -n "$(ls -A /Programs/BinUtils/2.33.1 2>/dev/null)" ]; then
+    echo "== bootstrap step skip (already rebuilt against self-built Glibc): BinUtils 2.33.1 pass 2 ..."
+  else
+    echo "== bootstrap step: Compile -b --no-dependencies BinUtils 2.33.1 pass 2 (rebuilt against self-built Glibc, LFS order) ..."
+    rm -rf /Data/Compile/Sources/binutils-2.33.1 /Programs/BinUtils/2.33.1
+    Compile -b --no-dependencies BinUtils 2.33.1 || { echo -e "${C_RED}!! bootstrap BinUtils 2.33.1 pass 2 failed${C_RESET}"; return 1; }
+    touch "$_binutilsPass2Marker"
+  fi
+  _refresh_index_view
+
+  # GMP pass 2: GMP is a library consumed by MPFR/MPC/GCC; rebuild it against the
+  # self-built Glibc so the whole numeric stack detaches from host libc.
+  _gmpPass2Marker=/System/Settings/.GMP-6.2.1-pass2
+  if [ -e "$_gmpPass2Marker" ] && [ -d /Programs/GMP/6.2.1 ] && [ -n "$(ls -A /Programs/GMP/6.2.1 2>/dev/null)" ]; then
+    echo "== bootstrap step skip (already rebuilt against self-built Glibc): GMP 6.2.1 pass 2 ..."
+  else
+    echo "== bootstrap step: Compile -b --no-dependencies GMP 6.2.1 pass 2 (rebuilt against self-built Glibc, LFS order) ..."
+    rm -rf /Data/Compile/Sources/gmp-6.2.1 /Programs/GMP/6.2.1
+    Compile -b --no-dependencies GMP 6.2.1 || { echo -e "${C_RED}!! bootstrap GMP 6.2.1 pass 2 failed${C_RESET}"; return 1; }
+    touch "$_gmpPass2Marker"
+  fi
+  _refresh_index_view
+
+  # MPFR pass 2: rebuild against self-built Glibc (and the rebuilt GMP).
+  _mpfrPass2Marker=/System/Settings/.MPFR-4.0.2-pass2
+  if [ -e "$_mpfrPass2Marker" ] && [ -d /Programs/MPFR/4.0.2 ] && [ -n "$(ls -A /Programs/MPFR/4.0.2 2>/dev/null)" ]; then
+    echo "== bootstrap step skip (already rebuilt against self-built Glibc): MPFR 4.0.2 pass 2 ..."
+  else
+    echo "== bootstrap step: Compile -b --no-dependencies MPFR 4.0.2 pass 2 (rebuilt against self-built Glibc, LFS order) ..."
+    rm -rf /Data/Compile/Sources/mpfr-4.0.2 /Programs/MPFR/4.0.2
+    Compile -b --no-dependencies MPFR 4.0.2 || { echo -e "${C_RED}!! bootstrap MPFR 4.0.2 pass 2 failed${C_RESET}"; return 1; }
+    touch "$_mpfrPass2Marker"
+  fi
+  _refresh_index_view
+
+  # LibMPC pass 2: rebuild against self-built Glibc (and the rebuilt GMP/MPFR).
+  _mpcPass2Marker=/System/Settings/.LibMPC-1.1.0-pass2
+  if [ -e "$_mpcPass2Marker" ] && [ -d /Programs/LibMPC/1.1.0 ] && [ -n "$(ls -A /Programs/LibMPC/1.1.0 2>/dev/null)" ]; then
+    echo "== bootstrap step skip (already rebuilt against self-built Glibc): LibMPC 1.1.0 pass 2 ..."
+  else
+    echo "== bootstrap step: Compile -b --no-dependencies LibMPC 1.1.0 pass 2 (rebuilt against self-built Glibc, LFS order) ..."
+    rm -rf /Data/Compile/Sources/mpc-1.1.0 /Programs/LibMPC/1.1.0
+    Compile -b --no-dependencies LibMPC 1.1.0 || { echo -e "${C_RED}!! bootstrap LibMPC 1.1.0 pass 2 failed${C_RESET}"; return 1; }
+    touch "$_mpcPass2Marker"
+  fi
+  _refresh_index_view
+
+  # Pass-2 completion is tracked by a marker file, NOT by the presence of
+  # /Programs/GCC/9.2.0 (pass 1 and pass 2 both populate that same tree, and the
+  # pass-1 skip check above must keep working after pass 2 overwrote it).
+  _gccPass2Marker=/System/Settings/.GCC-9.2.0-pass2
+  if [ -e "$_gccPass2Marker" ] && [ -d /Programs/GCC/9.2.0 ] && [ -n "$(ls -A /Programs/GCC/9.2.0 2>/dev/null)" ]; then
+    echo "== bootstrap step skip (already rebuilt against self-built Glibc): GCC 9.2.0 pass 2 ..."
+  else
+    echo "== bootstrap step: Compile -b --no-dependencies GCC 9.2.0 pass 2 (rebuilt against self-built Glibc, LFS order) ..."
+    # The out-of-tree build tree and the pass-1 program tree both carry links
+    # baked against the pre-Glibc world; wipe them so configure re-probes the
+    # post-Glibc environment (new libc headers via CPATH, new libc via
+    # LIBRARY_PATH) and SymlinkProgram re-links a fresh tree.
+    rm -rf /Data/Compile/Sources/gcc-9.2.0/_build /Programs/GCC/9.2.0
+    Compile -b --no-dependencies GCC 9.2.0 || { echo -e "${C_RED}!! bootstrap GCC 9.2.0 pass 2 failed${C_RESET}"; return 1; }
+    touch "$_gccPass2Marker"
+  fi
+  _refresh_index_view
+
+  # Deploy part complete: release the staging workdir. Recipe compilation is
+  # delegated to goboapp_compile (the -t goboapp[,recipes] entry point calls it
+  # right after this function returns).
+  [ -n "$GOBOWORK" ] && rm -rf "$GOBOWORK"
+  echo "goboapp deploy done"
+  return 0
+}
+
+goboapp_compile(){
+  # builtin goboapp target, part 2: compile user-specified recipes.
+  # Mirrors official Compile's dependency handling: before compiling an entry we
+  # perform the same lookup CheckDependencies does for every dependency rule -
+  # find_matching_package(rule, ['installed']) - i.e. we check whether a matching
+  # installed tree already exists under /Programs/<Name> (a Current symlink counts
+  # as an any-version match) and, if so, skip the compile. A rule is only 'missing'
+  # when no installed match exists, so repeat -t goboapp,<recipes> runs never
+  # rebuild something that is already installed - only absent recipes are built.
+  [[ -z "$tmpGOBORECIPES" ]] && return 0
+
+  echo "== goboapp compile phase: checking already-installed recipes (find_matching_package ['installed'] semantics) ..."
+  # Each entry stays unquoted on purpose: Compile takes "Name Version" as two separate
+  # positional args (Find_Recipe), and a bare name like "zlib" collapses to one arg.
+  # Entries are read one per line (not via IFS=',') so the default word-splitting is
+  # still in place inside the loop body when we call Compile.
+  printf '%s\n' "$tmpGOBORECIPES" | tr ',' '\n' | while IFS= read -r r; do
+    [ -z "$r" ] && continue
+    _rName=$(echo "$r" | awk '{print $1}')
+    _rVer=$(echo "$r" | awk '{print $2}')
+
+    _progdir=$(find /Programs -maxdepth 1 -type d -iname "$_rName" 2>/dev/null | head -n1)
+    _matched=''
+    if [ -n "$_progdir" ] && [ -d "$_progdir" ]; then
+      if [ -n "$_rVer" ]; then
+        if [ -d "$_progdir/$_rVer" ] && [ -n "$(ls -A "$_progdir/$_rVer" 2>/dev/null)" ]; then
+          _matched="$_rName $_rVer"
+        fi
+      elif [ -e "$_progdir/Current" ] && [ -d "$_progdir/Current" ]; then
+        _matched="$_rName $(basename "$(readlink "$_progdir/Current" 2>/dev/null)")"
+      fi
+    fi
+    if [ -n "$_matched" ]; then
+      echo "== recipe skip (already installed): $r (matched $_matched) ..."
+      continue
+    fi
+    echo "== user recipe: Compile -b $r ..."
+    Compile -b $r || { echo -e "${C_RED}!! recipe $r compile failed${C_RESET}"; continue; }
+    # The freshly built recipe's SymlinkProgram links land in /System/Links, but
+    # Runner's hard-coded search path and GCC's collect-ld look at /System/Index;
+    # refresh the runtime views so the new program/lib/header names actually
+    # resolve (e.g. libz.so from a newly installed ZLib).
+    _refresh_index_view
+  done
+
+  echo "goboapp compile done"
+  return 0
+}
+
 buildsetupfuns(){
 # pvesetnat, meant to be as a file and used as a instant cmd for this inst.sh, so we write it in cmdstr form
 IFS='' read -r -d '' pvesetnat <<"EOFF"
@@ -2417,6 +3083,12 @@ while [[ $# -ge 1 ]]; do
           [[ "${1%%,*}" =~ ^debian(10|11|12)$ ]] && tmpTARGETMODE='0' && [[ $tmpTARGETMODE != 1 && $forcemaintainmode != 1 ]] && echo -n "debian ver given,will force debootstrap instmode and specified debian target" && [[ "$tmpADDONSAPPS" != '' ]] && echo ",apps to install after os boot:"$tmpADDONSAPPS
           [[ "$1" != *","* && "$1" =~ ^debian[^0-9]+$ ]] && tmpTARGETMODE='10' && [[ $tmpTARGETMODE != 1 && $forcemaintainmode != 1 ]] && echo -n "app name given, will force appinst mode" && [[ "$tmpADDONSAPPS" != '' ]] && echo ",apps to install into devdesk:"$tmpADDONSAPPS ;;
         debian10r) tmpTARGETMODE='0' ;;
+        goboapp*) tmpTARGETMODE='11' && tmpTARGET='goboapp'
+          # spaces are preserved on purpose: a recipe entry may be a "Name Version" pair
+          # (e.g. -t "goboapp,LibCDB 1.4.2"); Compile uses the two positional args separately
+          [[ "$1" == *","* ]] && { tmpGOBORECIPES="${1#*,}"; }
+          [[ $tmpTARGETMODE != 1 && $forcemaintainmode != 1 ]] && echo -n "goboapp given,will deploy embedded Gobo Runner+Compile toolchain"${tmpGOBORECIPES:+",recipes to compile after deploy: "$tmpGOBORECIPES} && echo
+          ;;
         devdesk*) 
         [[ "$tmpTARGET" == 'devdesk' ]] && { tmpTARGETMODE='10' && echo "devdesk given,will force install pve only (without app)"; } || {
         echo -e "${C_RED}other devdesk variable target was temply deprecated, for now, you can use -t appname or -t devdesk instead to install a embeded devdesk!${C_RESET}" && exit 1
@@ -2476,6 +3148,9 @@ while [[ $# -ge 1 ]]; do
   done
   FORCEINSTCTL=$(IFS=,; echo "${FORCEINSTCTL_ARR[*]}")
   [[ -n "$FORCEINSTCTL" ]] && [[ $tmpTARGETMODE != 1 && $forcemaintainmode != 1 ]] && echo "instctl forced to some value,will force instctl (and post process)"
+
+# builtin goboapp target: deploy Gobo Runner+Compile toolchain now, compile recipes after if given (-t goboapp[,recipe...])
+[[ "$tmpTARGETMODE" == '11' ]] && { gobotoolchain_deploy && goboapp_compile; exit $?; }
 
 
 #echo -en "\n${C_CYAN} # Checking Prerequisites: ${C_RESET}"
